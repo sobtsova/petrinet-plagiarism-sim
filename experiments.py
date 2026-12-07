@@ -1,62 +1,94 @@
+import math
 import random
+import statistics
 from pathlib import Path
 from typing import Dict, List, Tuple
+
 import matplotlib.pyplot as plt
+
 from petri_model import ParallelPlagiarismPetriModel
 
 
-def run_verification(out_lines: List[str]) -> None:
-    header = "=== 3.3 ВЕРИФІКАЦІЯ ІМІТАЦІЙНОЇ МОДЕЛІ (ДЕТЕРМІНОВАНИЙ РЕЖИМ) ==="
-    cols = f"{'№':<3} | {'N':<4} | {'P':<3} | {'C':<3} | {'M':<3} | {'T_mod (с)':<10} | {'Завантаження'}"
-    sep = "-" * 60
-    print(f"\n{header}\n{cols}\n{sep}")
-    out_lines.extend([header, cols, sep])
+def simulate_with_params(
+    N: int,
+    P: int,
+    C: int,
+    tr_params_ms: Dict[str, Tuple[float, float]],
+    runs: int = 100,
+    scale_t3_by_chunk: bool = True,
+) -> Dict[str, float]:
+    t_vals: List[float] = []
+    rho_vals: List[float] = []
 
-    test_cases = [
+    for _ in range(runs):
+        model = ParallelPlagiarismPetriModel(
+            N=N,
+            P=P,
+            C=C,
+            params_ms=tr_params_ms,
+            scale_t3_by_chunk=scale_t3_by_chunk,
+        )
+        net = model.build_network()
+        res = net.run(
+            stop_place="p7",
+            worker_place="p3",
+            total_workers=P,
+            pool_start_tr="t2",
+            pool_end_tr="t4",
+        )
+        t_vals.append(res["T_par_s"])
+        rho_vals.append(res["rho_worker"])
+
+    return {
+        "T_mod": statistics.mean(t_vals),
+        "std": statistics.stdev(t_vals) if len(t_vals) > 1 else 0.0,
+        "rho": statistics.mean(rho_vals),
+    }
+
+
+def run_all_experiments(
+    runs: int = 100,
+    seed: int = 42,
+    out_dir: Path = Path("."),
+) -> str:
+    random.seed(seed)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lines: List[str] = []
+
+    lines.append("=== 3.3 ВЕРИФІКАЦІЯ ІМІТАЦІЙНОЇ МОДЕЛІ (ДЕТЕРМІНОВАНИЙ РЕЖИМ) ===")
+    lines.append("№   | N    | P   | C   | M   | T_mod (с)  | Завантаження")
+    lines.append("-" * 60)
+
+    ver_cases: List[Tuple[int, int, int]] = [
         (4, 1, 1),
         (4, 2, 1),
         (4, 4, 1),
         (5, 2, 1),
         (100, 4, 5),
     ]
-
-    for idx, (n_val, p_val, c_val) in enumerate(test_cases, start=1):
-        test_delays = {
+    for idx, (N, P, C) in enumerate(ver_cases, start=1):
+        M = math.ceil(N / C)
+        det_params: Dict[str, Tuple[float, float]] = {
             "t1": (5.0, 0.0),
-            "t2": (10.0 + 2.0 * p_val, 0.0),
-            "t3": (0.5 * c_val, 0.0),
-            "t4": (40.0 * c_val, 0.0),
-            "t5": (0.1 * c_val, 0.0),
-            "t6": (2.0 + 0.5 * p_val, 0.0),
+            "t2": (10.0 + 2.0 * P, 0.0),
+            "t3": (40.6, 0.0),
+            "t4": (0.5 * M, 0.0),
+            "t5": (2.0 + 0.5 * P, 0.0),
         }
-        model = ParallelPlagiarismPetriModel(
-            num_files=n_val,
-            num_processes=p_val,
-            chunksize=c_val,
-            mu_sigma=test_delays,
-            deterministic=True,
+        r = simulate_with_params(N=N, P=P, C=C, tr_params_ms=det_params, runs=1, scale_t3_by_chunk=True)
+        lines.append(
+            f"{idx:<3} | {N:<4} | {P:<3} | {C:<3} | {M:<3} | {r['T_mod']:<10.4f} | {r['rho']:.3f}"
         )
-        net = model.build_network(log_events=(idx == 4))
-        result = net.run("p3", p_val)
-        row = (
-            f"{idx:<3} | {n_val:<4} | {p_val:<3} | {c_val:<3} | {model.M:<3} | "
-            f"{result['time_sec']:<10.4f} | {result['utilization']:.3f}"
-        )
-        print(row)
-        out_lines.append(row)
 
+    base_params: Dict[str, Tuple[float, float]] = {
+        "t1": (15.0, 2.0),
+        "t2": (20.0 + 1.5 * 12, 2.5),
+        "t3": (47.5, 4.0),
+        "t4": (3.0, 0.5),
+        "t5": (10.0, 1.5),
+    }
 
-def run_accuracy_comparison(out_lines: List[str]) -> Tuple[List[int], List[float], List[float]]:
-    header = "\n=== 4.2 ПОРІВНЯННЯ ТОЧНОСТІ З РЕАЛЬНОЮ ПРОГРАМОЮ (k=7, 100 прогонів) ==="
-    cols = (
-        f"{'N':<4} | {'P':<3} | {'T_real (с)':<10} | {'T_mod (с)':<10} | "
-        f"{'Похибка (%)':<11} | {'S_real':<7} | {'S_mod'}"
-    )
-    sep = "-" * 68
-    print(f"{header}\n{cols}\n{sep}")
-    out_lines.extend([header, cols, sep])
-
-    real_data: Dict[Tuple[int, int], float] = {
+    real_times_map: Dict[Tuple[int, int], float] = {
         (25, 1): 1.1761,
         (25, 2): 0.7626,
         (25, 4): 0.5802,
@@ -73,49 +105,45 @@ def run_accuracy_comparison(out_lines: List[str]) -> Tuple[List[int], List[float
         (500, 12): 3.7243,
     }
 
-    seq_real_map: Dict[int, float] = {}
-    seq_mod_map: Dict[int, float] = {}
+    lines.append("")
+    lines.append(f"=== 4.2 ПОРІВНЯННЯ ТОЧНОСТІ З РЕАЛЬНОЮ ПРОГРАМОЮ (k=7, {runs} прогонів) ===")
+    lines.append("N    | P   | T_real (с) | T_mod (с)  | Похибка (%) | S_real  | S_mod")
+    lines.append("-" * 68)
 
-    p_500: List[int] = []
+    speedup_500_p: List[int] = [1, 2, 4, 8, 12]
     s_real_500: List[float] = []
     s_mod_500: List[float] = []
 
-    for (n_val, p_val), t_real in real_data.items():
-        stats = ParallelPlagiarismPetriModel(n_val, p_val, shingle_size=7).simulate_many(runs=100)
-        t_mod = stats["mean_sec"]
-        if p_val == 1:
-            seq_real_map[n_val] = t_real
-            seq_mod_map[n_val] = t_mod
-        rel_error = abs(t_mod - t_real) / t_real * 100.0
-        s_real = seq_real_map[n_val] / t_real
-        s_mod = seq_mod_map[n_val] / t_mod
+    for N in [25, 125, 500]:
+        t_real_seq = real_times_map[(N, 1)]
+        t_mod_seq = simulate_with_params(N=N, P=1, C=N, tr_params_ms=base_params, runs=runs)["T_mod"]
 
-        if n_val == 500:
-            p_500.append(p_val)
-            s_real_500.append(round(s_real, 2))
-            s_mod_500.append(round(s_mod, 2))
+        p_values = [1, 2, 4, 8, 12] if N == 25 else [1, 4, 8, 12]
+        for P in p_values:
+            C = N if P == 1 else max(1, N // (4 * P))
+            t_real = real_times_map[(N, P)]
+            t_mod = simulate_with_params(N=N, P=P, C=C, tr_params_ms=base_params, runs=runs)["T_mod"]
+            err_pct = abs(t_mod - t_real) / t_real * 100.0 if t_real > 0 else 0.0
+            s_real = t_real_seq / t_real if t_real > 0 else 0.0
+            s_mod = t_mod_seq / t_mod if t_mod > 0 else 0.0
+            lines.append(
+                f"{N:<4} | {P:<3} | {t_real:<10.4f} | {t_mod:<10.4f} | {err_pct:<11.2f} | {s_real:<7.2f} | {s_mod:.2f}"
+            )
 
-        row = (
-            f"{n_val:<4} | {p_val:<3} | {t_real:<10.4f} | {t_mod:<10.4f} | "
-            f"{rel_error:<11.2f} | {s_real:<7.2f} | {s_mod:.2f}"
-        )
-        print(row)
-        out_lines.append(row)
+    t_real_seq_500 = real_times_map[(500, 1)]
+    t_mod_seq_500 = simulate_with_params(N=500, P=1, C=500, tr_params_ms=base_params, runs=runs)["T_mod"]
+    for P in speedup_500_p:
+        C_p = max(1, 500 // (4 * P))
+        tr_p = real_times_map[(500, P)]
+        tm_p = simulate_with_params(N=500, P=P, C=C_p, tr_params_ms=base_params, runs=runs)["T_mod"]
+        s_real_500.append(t_real_seq_500 / tr_p)
+        s_mod_500.append(t_mod_seq_500 / tm_p)
 
-    return p_500, s_real_500, s_mod_500
+    N_k, P_k = 500, 12
+    C_k = max(1, N_k // (4 * P_k))
+    t_seq_ref = simulate_with_params(N=N_k, P=1, C=N_k, tr_params_ms=base_params, runs=runs)["T_mod"]
 
-
-def run_shingle_length_experiment(out_lines: List[str]) -> Tuple[List[int], List[float], List[float]]:
-    header = "\n=== 4.3.1 ВПЛИВ ДОВЖИНИ ШИНГЛА k (N=500, P=12, 100 прогонів) ==="
-    cols = (
-        f"{'k':<4} | {'T_real (с)':<10} | {'T_mod (с)':<10} | {'Похибка (%)':<11} | "
-        f"{'S_mod':<7} | {'Завантаження'}"
-    )
-    sep = "-" * 68
-    print(f"{header}\n{cols}\n{sep}")
-    out_lines.extend([header, cols, sep])
-
-    real_k_data: Dict[int, float] = {
+    k_real_map: Dict[int, float] = {
         2: 3.3028,
         3: 3.4126,
         5: 3.5532,
@@ -124,130 +152,102 @@ def run_shingle_length_experiment(out_lines: List[str]) -> Tuple[List[int], List
         15: 4.3652,
         20: 4.7083,
     }
+    k_factor_map: Dict[int, float] = {
+        2: 20.3808 / 23.7168,
+        3: 21.0238 / 23.7168,
+        5: 22.3112 / 23.7168,
+        7: 1.0,
+        10: 26.3166 / 23.7168,
+        15: 30.5199 / 23.7168,
+        20: 33.1009 / 23.7168,
+    }
 
-    k_vals: List[int] = []
-    t_real_vals: List[float] = []
-    t_mod_vals: List[float] = []
+    lines.append("")
+    lines.append(f"=== 4.3.1 ВПЛИВ ДОВЖИНИ ШИНГЛА k (N={N_k}, P={P_k}, {runs} прогонів) ===")
+    lines.append("k    | T_real (с) | T_mod (с)  | Похибка (%) | S_mod   | Завантаження")
+    lines.append("-" * 68)
 
-    for k_val, t_real_par in real_k_data.items():
-        seq_stats = ParallelPlagiarismPetriModel(500, 1, shingle_size=k_val).simulate_many(runs=100)
-        par_stats = ParallelPlagiarismPetriModel(500, 12, shingle_size=k_val).simulate_many(runs=100)
-        t_mod = par_stats["mean_sec"]
-        rel_error = abs(t_mod - t_real_par) / t_real_par * 100.0
-        s_mod = seq_stats["mean_sec"] / t_mod
+    k_vals_list: List[int] = []
+    t_real_k_list: List[float] = []
+    t_mod_k_list: List[float] = []
 
-        k_vals.append(k_val)
-        t_real_vals.append(t_real_par)
-        t_mod_vals.append(t_mod)
-
-        row = (
-            f"{k_val:<4} | {t_real_par:<10.4f} | {t_mod:<10.4f} | {rel_error:<11.2f} | "
-            f"{s_mod:<7.2f} | {par_stats['mean_util']:.3f}"
+    for k_val, factor in k_factor_map.items():
+        scaled_params: Dict[str, Tuple[float, float]] = {
+            "t1": (base_params["t1"][0] * factor, base_params["t1"][1] * factor),
+            "t2": base_params["t2"],
+            "t3": (base_params["t3"][0] * factor, base_params["t3"][1] * factor),
+            "t4": base_params["t4"],
+            "t5": base_params["t5"],
+        }
+        r = simulate_with_params(N=N_k, P=P_k, C=C_k, tr_params_ms=scaled_params, runs=runs)
+        t_real_k = k_real_map[k_val]
+        err_k = abs(r["T_mod"] - t_real_k) / t_real_k * 100.0 if t_real_k > 0 else 0.0
+        s_mod_k = t_seq_ref / r["T_mod"] if r["T_mod"] > 0 else 0.0
+        lines.append(
+            f"{k_val:<4} | {t_real_k:<10.4f} | {r['T_mod']:<10.4f} | {err_k:<11.2f} | {s_mod_k:<7.2f} | {r['rho']:.3f}"
         )
-        print(row)
-        out_lines.append(row)
+        k_vals_list.append(k_val)
+        t_real_k_list.append(t_real_k)
+        t_mod_k_list.append(r["T_mod"])
 
-    return k_vals, t_real_vals, t_mod_vals
+    lines.append("")
+    lines.append(f"=== 4.3.2 ВПЛИВ РОЗМІРУ ПОРЦІЇ CHUNKSIZE C (N={N_k}, P={P_k}, k=7, {runs} прогонів) ===")
+    lines.append("C    | M    | T_mod (с)  | std (с)   | S_mod   | Завантаження")
+    lines.append("-" * 60)
 
+    c_values = [1, 2, 5, 11, 21, 42]
+    t_mod_c_list: List[float] = []
 
-def run_chunksize_experiment(out_lines: List[str]) -> Tuple[List[int], List[float]]:
-    header = "\n=== 4.3.2 ВПЛИВ РОЗМІРУ ПОРЦІЇ CHUNKSIZE C (N=500, P=12, k=7, 100 прогонів) ==="
-    cols = f"{'C':<4} | {'M':<4} | {'T_mod (с)':<10} | {'std (с)':<9} | {'S_mod':<7} | {'Завантаження'}"
-    sep = "-" * 60
-    print(f"{header}\n{cols}\n{sep}")
-    out_lines.extend([header, cols, sep])
-
-    seq_time = ParallelPlagiarismPetriModel(500, 1, shingle_size=7).simulate_many(runs=100)["mean_sec"]
-
-    c_vals = [1, 2, 5, 11, 21, 42]
-    t_mod_c: List[float] = []
-
-    for c_val in c_vals:
-        model = ParallelPlagiarismPetriModel(500, 12, shingle_size=7, chunksize=c_val)
-        stats = model.simulate_many(runs=100)
-        s_mod = seq_time / stats["mean_sec"]
-        t_mod_c.append(stats["mean_sec"])
-
-        row = (
-            f"{c_val:<4} | {model.M:<4} | {stats['mean_sec']:<10.4f} | {stats['std_sec']:<9.4f} | "
-            f"{s_mod:<7.2f} | {stats['mean_util']:.3f}"
+    for c_val in c_values:
+        m_val = math.ceil(N_k / c_val)
+        r = simulate_with_params(N=N_k, P=P_k, C=c_val, tr_params_ms=base_params, runs=runs)
+        s_mod_c = t_seq_ref / r["T_mod"] if r["T_mod"] > 0 else 0.0
+        lines.append(
+            f"{c_val:<4} | {m_val:<4} | {r['T_mod']:<10.4f} | {r['std']:<9.4f} | {s_mod_c:<7.2f} | {r['rho']:.3f}"
         )
-        print(row)
-        out_lines.append(row)
+        t_mod_c_list.append(r["T_mod"])
 
-    return c_vals, t_mod_c
+    report_text = "\n".join(lines)
+    (out_dir / "experiment_tables.txt").write_text(report_text, encoding="utf-8")
+    print(report_text)
 
-
-def build_plots(
-    p_500: List[int],
-    s_real_500: List[float],
-    s_mod_500: List[float],
-    k_vals: List[int],
-    t_real_k: List[float],
-    t_mod_k: List[float],
-    c_vals: List[int],
-    t_mod_c: List[float],
-    out_dir: Path,
-) -> None:
-    plt.rcParams["font.sans-serif"] = "DejaVu Sans"
-
-    plt.figure(figsize=(7, 4.5))
-    plt.plot(p_500, s_real_500, marker="o", linestyle="--", color="black", label="Реальна програма (S_real)")
-    plt.plot(p_500, s_mod_500, marker="s", linestyle="-", color="dimgray", label="Модель мережі Петрі (S_mod)")
-    plt.title("Залежність прискорення від кількості процесів (N=500, k=7)")
+    plt.figure(figsize=(6.5, 4.2))
+    plt.plot(speedup_500_p, s_real_500, marker="o", linestyle="--", label="Реальна програма (S_real)")
+    plt.plot(speedup_500_p, s_mod_500, marker="s", label="Модель мережі Петрі (S_mod)")
     plt.xlabel("Кількість процесів P, од.")
     plt.ylabel("Коефіцієнт прискорення S, од.")
-    plt.grid(True, linestyle=":", alpha=0.6)
+    plt.title("Залежність прискорення від кількості процесів (N=500, k=7)")
     plt.legend()
+    plt.grid(True, linestyle=":", alpha=0.7)
     plt.tight_layout()
-    plt.savefig(out_dir / "fig_4_1_speedup.png", dpi=300)
+    plt.savefig(out_dir / "fig_4_1_speedup.png", dpi=200)
     plt.close()
 
-    plt.figure(figsize=(7, 4.5))
-    plt.plot(k_vals, t_real_k, marker="o", linestyle="--", color="black", label="Реальний час (T_real)")
-    plt.plot(k_vals, t_mod_k, marker="s", linestyle="-", color="dimgray", label="Модельний час (T_mod)")
-    plt.title("Вплив довжини шингла k на час виконання (N=500, P=12)")
+    plt.figure(figsize=(6.5, 4.2))
+    plt.plot(k_vals_list, t_real_k_list, marker="o", linestyle="--", label="Реальний час (T_real)")
+    plt.plot(k_vals_list, t_mod_k_list, marker="s", label="Модельний час (T_mod)")
     plt.xlabel("Довжина шингла k, слів")
     plt.ylabel("Час виконання T, с")
-    plt.grid(True, linestyle=":", alpha=0.6)
+    plt.title("Вплив довжини шингла k на час виконання (N=500, P=12)")
     plt.legend()
+    plt.grid(True, linestyle=":", alpha=0.7)
     plt.tight_layout()
-    plt.savefig(out_dir / "fig_4_2_shingle.png", dpi=300)
+    plt.savefig(out_dir / "fig_4_2_shingle.png", dpi=200)
     plt.close()
 
-    plt.figure(figsize=(7, 4.5))
-    plt.plot(c_vals, t_mod_c, marker="o", linestyle="-", color="black", label="Модельний час T_mod, с")
-    plt.title("Вплив розміру порції C на модельний час (N=500, P=12, k=7)")
+    plt.figure(figsize=(6.5, 4.2))
+    plt.plot(c_values, t_mod_c_list, marker="o", label="Модельний час T_mod, с")
     plt.xlabel("Розмір порції C, шт.")
     plt.ylabel("Середній час T_mod, с")
-    plt.grid(True, linestyle=":", alpha=0.6)
+    plt.title("Вплив розміру порції C на модельний час (N=500, P=12, k=7)")
     plt.legend()
+    plt.grid(True, linestyle=":", alpha=0.7)
     plt.tight_layout()
-    plt.savefig(out_dir / "fig_4_3_chunksize.png", dpi=300)
+    plt.savefig(out_dir / "fig_4_3_chunksize.png", dpi=200)
     plt.close()
+
+    return report_text
 
 
 if __name__ == "__main__":
-    random.seed(42)
-    out_dir = Path(__file__).resolve().parent
-    lines: List[str] = []
-
-    run_verification(lines)
-    p_500, s_real_500, s_mod_500 = run_accuracy_comparison(lines)
-    k_vals, t_real_k, t_mod_k = run_shingle_length_experiment(lines)
-    c_vals, t_mod_c = run_chunksize_experiment(lines)
-
-    build_plots(
-        p_500,
-        s_real_500,
-        s_mod_500,
-        k_vals,
-        t_real_k,
-        t_mod_k,
-        c_vals,
-        t_mod_c,
-        out_dir,
-    )
-
-    (out_dir / "experiment_tables.txt").write_text("\n".join(lines), encoding="utf-8")
-    print("\nГотово! Таблиці збережено у experiment_tables.txt, графіки — у PNG поруч із файлом.")
+    run_all_experiments(runs=100, seed=42)
